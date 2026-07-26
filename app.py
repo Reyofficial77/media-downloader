@@ -1,0 +1,427 @@
+"""
+Media Downloader - Backend Flask
+Mendukung: YouTube, TikTok, Instagram
+Bisa download: Video (No WM/HD), Audio (MP3), Foto/Gambar
+
+Arsitektur download:
+- /api/info   -> sekali panggil, ekstrak metadata SEKALIGUS link-link
+                 media langsung dari CDN sumber (tanpa download ke server).
+- /api/fetch  -> proxy streaming: menyalurkan bytes dari CDN sumber ke
+                 browser user secara langsung (tanpa disimpan penuh dulu
+                 di server), tapi tetap lewat domain kita sendiri supaya
+                 header attachment & auto-download di browser reliable.
+- /api/download -> khusus kasus yang WAJIB diproses di server: audio
+                 (butuh convert ke MP3 pakai ffmpeg) dan foto carousel
+                 (butuh dibungkus jadi .zip).
+
+Dijalankan di Termux dengan: python app.py
+"""
+
+import os
+import re
+import shutil
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from flask import Flask, request, jsonify, send_file, render_template, Response, stream_with_context
+from flask_cors import CORS
+import yt_dlp
+
+app = Flask(__name__)
+CORS(app)
+
+DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "media_downloader_tmp"
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+PLATFORM_PATTERNS = {
+    "youtube": re.compile(r"(youtube\.com|youtu\.be)", re.I),
+    "tiktok": re.compile(r"tiktok\.com", re.I),
+    "instagram": re.compile(r"instagram\.com", re.I),
+}
+
+# Whitelist domain CDN yang boleh di-proxy lewat /api/fetch.
+# Mencegah endpoint ini disalahgunakan jadi open proxy sembarang URL.
+ALLOWED_CDN_HOSTS = (
+    "googlevideo.com", "ytimg.com", "ggpht.com",
+    "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "muscdn.com",
+    "cdninstagram.com", "fbcdn.net",
+)
+
+UA_HEADER = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
+
+# Kalau ada file cookies.txt di folder project ini, otomatis dipakai supaya
+# yt-dlp dianggap "sudah login" saat akses Instagram/TikTok/YouTube yang
+# butuh autentikasi (postingan tertentu, video age-restricted, dll).
+# Cara bikin cookies.txt: pakai ekstensi browser "Get cookies.txt LOCALLY",
+# login ke platform terkait di browser HP/PC, lalu export cookies-nya ke
+# file bernama persis "cookies.txt" dan taruh sejajar dengan app.py ini.
+COOKIES_FILE = Path(__file__).parent / "cookies.txt"
+
+
+def base_ydl_opts() -> dict:
+    """Opsi dasar yt-dlp, otomatis pakai cookies.txt kalau file-nya ada."""
+    opts = {"quiet": True, "no_warnings": True}
+    if COOKIES_FILE.exists():
+        opts["cookiefile"] = str(COOKIES_FILE)
+    return opts
+
+
+def friendly_error(exc: Exception) -> str:
+    """Terjemahkan error teknis yt-dlp jadi pesan yang gampang dipahami."""
+    msg = str(exc)
+
+    if "empty media response" in msg.lower() or "cookies" in msg.lower():
+        return (
+            "Instagram menolak kasih data untuk link ini, dan cara tanpa-login "
+            "(embed publik) juga tidak berhasil — kemungkinan postingannya "
+            "private, sudah dihapus, atau berupa carousel banyak foto/video. "
+            "Aktifkan fallback RapidAPI (lihat README bagian 6) untuk peluang "
+            "lebih besar, atau opsi terakhir pakai cookies.txt."
+        )
+    if "private" in msg.lower():
+        return "Konten ini bersifat privat, tidak bisa diakses tanpa login sebagai akun yang punya izin."
+    if "unsupported url" in msg.lower():
+        return "Link ini belum dikenali formatnya oleh yt-dlp. Pastikan link-nya valid dan lengkap."
+    if "video unavailable" in msg.lower() or "not available" in msg.lower():
+        return "Konten sudah tidak tersedia (dihapus/private/dibatasi wilayah)."
+    if "sign in" in msg.lower() or "age" in msg.lower():
+        return "Konten ini butuh verifikasi login/umur di platform aslinya."
+
+    # fallback: tetap tampilkan pesan asli tapi dipangkas biar gak kepanjangan
+    return msg.split("\n")[0][:220]
+
+
+def instagram_shortcode(url: str):
+    m = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else None
+
+
+def instagram_embed_fallback(url: str):
+    """Alternatif tanpa cookies: ambil data dari halaman embed publik Instagram
+    (instagram.com/p/<kode>/embed/captioned/), yang memang didesain untuk
+    diakses tanpa login. Bekerja untuk kebanyakan postingan publik (foto/video
+    tunggal). Tidak bisa untuk carousel penuh atau akun private."""
+    shortcode = instagram_shortcode(url)
+    if not shortcode:
+        return None
+
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+    try:
+        r = requests.get(embed_url, headers=UA_HEADER, timeout=15)
+        r.raise_for_status()
+    except Exception:
+        return None
+
+    html = r.text
+
+    def unescape(s):
+        return s.encode().decode("unicode_escape") if s else s
+
+    video_match = re.search(r'"video_url"\s*:\s*"([^"]+)"', html)
+    image_match = re.search(r'"display_url"\s*:\s*"([^"]+)"', html)
+    title_match = re.search(r'<meta property="og:title" content="([^"]*)"', html)
+
+    video_url = unescape(video_match.group(1)) if video_match else None
+    image_url = unescape(image_match.group(1)) if image_match else None
+
+    if not video_url and not image_url:
+        return None  # postingan private/dihapus, embed publik juga gak dapat apa-apa
+
+    is_photo = bool(image_url and not video_url)
+
+    return {
+        "platform": "instagram",
+        "title": (title_match.group(1) if title_match else "Instagram post"),
+        "thumbnail": image_url or video_url,
+        "uploader": "-",
+        "is_gallery": False,
+        "photo_count": 1 if is_photo else 0,
+        "links": {
+            "video": video_url,
+            "video_alt": None,
+            "photos": [image_url] if is_photo else [],
+        },
+    }
+
+
+# Fallback tingkat ketiga (opsional): layanan Instagram downloader pihak
+# ketiga di RapidAPI. Ini yang dipakai kebanyakan situs "instagram
+# downloader" -- mereka juga mengandalkan API serupa, bukan trik ajaib.
+# Cara aktifkan: daftar gratis di rapidapi.com, cari "Instagram Downloader"
+# (nama yang dipakai di sini: "instagram-downloader-download-instagram-
+# videos-stories"), ambil API key-nya, lalu set env var RAPIDAPI_KEY
+# sebelum menjalankan app.py. Kalau env var kosong, tier ini otomatis
+# dilewati (tidak ada error).
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "")
+# Ganti sesuai host API RapidAPI yang kamu subscribe (lihat tab Code
+# Snippets di halaman API-nya untuk nilai X-RapidAPI-Host yang pas).
+RAPIDAPI_HOST = os.environ.get("RAPIDAPI_HOST", "")
+RAPIDAPI_PATH = os.environ.get("RAPIDAPI_PATH", "")  # contoh: "/api/v1/download"
+
+
+def rapidapi_instagram_fallback(url: str):
+    if not RAPIDAPI_KEY or not RAPIDAPI_HOST or not RAPIDAPI_PATH:
+        return None
+    try:
+        r = requests.get(
+            f"https://{RAPIDAPI_HOST}{RAPIDAPI_PATH}",
+            params={"url": url},
+            headers={
+                "X-RapidAPI-Key": RAPIDAPI_KEY,
+                "X-RapidAPI-Host": RAPIDAPI_HOST,
+            },
+            timeout=20,
+        )
+        r.raise_for_status()
+        raw = r.json()
+    except Exception:
+        return None
+
+    # Struktur nyata dari API yang dipakai: {"success":true,"data":{...}}
+    payload = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    medias = payload.get("medias") or []
+    if not medias:
+        return None
+
+    videos = [m.get("url") for m in medias if m.get("type") == "video" and m.get("url")]
+    photos = [m.get("url") for m in medias if m.get("type") in ("image", "photo") and m.get("url")]
+    if not videos and not photos:
+        return None
+
+    owner = payload.get("owner") or {}
+    return {
+        "platform": "instagram",
+        "title": payload.get("title") or "Instagram post",
+        "thumbnail": payload.get("thumbnail") or (videos[0] if videos else photos[0]),
+        "uploader": payload.get("author") or owner.get("username") or "-",
+        "is_gallery": len(photos) > 1,
+        "photo_count": len(photos),
+        "links": {"video": (videos[0] if videos else None), "video_alt": None, "photos": photos},
+    }
+
+
+def detect_platform(url: str) -> str:
+    for name, pattern in PLATFORM_PATTERNS.items():
+        if pattern.search(url):
+            return name
+    return "unknown"
+
+
+def is_proxyable(url: str) -> bool:
+    """Amankan /api/fetch dari jadi open-proxy: izinkan domain CDN resmi
+    platform, ATAU URL yang jelas-jelas mengarah ke file media langsung
+    (dipakai untuk link dari layanan fallback pihak ketiga)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = parsed.netloc.lower()
+    if any(host.endswith(allowed) for allowed in ALLOWED_CDN_HOSTS):
+        return True
+    return parsed.path.lower().endswith((".mp4", ".jpg", ".jpeg", ".png", ".webp", ".m4a", ".mp3"))
+
+
+def cleanup(path: Path):
+    try:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.exists():
+            path.unlink()
+    except Exception:
+        pass
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/info", methods=["POST"])
+def info():
+    """Ambil metadata + link-link media langsung dari CDN sumber (1x panggil saja)."""
+    data = request.get_json(force=True) or {}
+    url = (data.get("url") or "").strip()
+
+    if not url:
+        return jsonify({"error": "Link tidak boleh kosong."}), 400
+
+    platform = detect_platform(url)
+    if platform == "unknown":
+        return jsonify({
+            "error": "Platform belum didukung. Gunakan link YouTube, TikTok, atau Instagram."
+        }), 400
+
+    ydl_opts = {
+        **base_ydl_opts(),
+        "skip_download": True,
+        # ambil satu format gabungan video+audio langsung (tanpa perlu
+        # di-merge ffmpeg) supaya bisa langsung dikasih linknya ke user
+        "format": "best",
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            meta = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        if platform == "instagram":
+            fallback = instagram_embed_fallback(url) or rapidapi_instagram_fallback(url)
+            if fallback:
+                return jsonify(fallback)
+        return jsonify({"error": friendly_error(exc)}), 500
+
+    entries = meta.get("entries") if meta.get("_type") == "playlist" else None
+    is_gallery = bool(entries)
+
+    thumbnail = meta.get("thumbnail")
+    links = {"video": None, "video_alt": None, "photos": []}
+
+    if is_gallery and entries:
+        thumbnail = thumbnail or entries[0].get("thumbnail")
+        for e in entries:
+            u = e.get("url")
+            if not u:
+                continue
+            if e.get("vcodec") in (None, "none"):
+                links["photos"].append(u)
+            elif not links["video"]:
+                links["video"] = u
+    else:
+        if platform == "instagram" and meta.get("vcodec") in (None, "none") and meta.get("url"):
+            links["photos"].append(meta["url"])
+        else:
+            links["video"] = meta.get("url")
+
+        # cari varian kualitas lain buat tombol "HD" / kedua
+        formats = meta.get("formats") or []
+        progressive = [
+            f for f in formats
+            if f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+            and f.get("url")
+        ]
+        progressive.sort(key=lambda f: f.get("height") or 0)
+        if progressive:
+            links["video"] = links["video"] or progressive[0]["url"]
+            links["video_alt"] = progressive[-1]["url"]
+
+    result = {
+        "platform": platform,
+        "title": meta.get("title") or "Tanpa judul",
+        "thumbnail": thumbnail,
+        "uploader": meta.get("uploader") or meta.get("channel") or "-",
+        "is_gallery": is_gallery,
+        "photo_count": len(links["photos"]),
+        "links": links,
+    }
+    return jsonify(result)
+
+
+@app.route("/api/fetch")
+def fetch_proxy():
+    """Proxy streaming: teruskan bytes dari CDN sumber langsung ke browser,
+    tanpa nunggu file selesai penuh dulu di server (chunk-by-chunk)."""
+    src = request.args.get("src", "")
+    filename = request.args.get("name", "download")
+
+    if not src or not is_proxyable(src):
+        return jsonify({"error": "Sumber file tidak valid."}), 400
+
+    try:
+        upstream = requests.get(src, headers=UA_HEADER, stream=True, timeout=30)
+        upstream.raise_for_status()
+    except Exception as exc:
+        return jsonify({"error": f"Gagal mengambil file dari sumber: {exc}"}), 502
+
+    def generate():
+        for chunk in upstream.iter_content(chunk_size=65536):
+            if chunk:
+                yield chunk
+
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Type": upstream.headers.get("Content-Type", "application/octet-stream"),
+    }
+    if upstream.headers.get("Content-Length"):
+        headers["Content-Length"] = upstream.headers["Content-Length"]
+
+    return Response(stream_with_context(generate()), headers=headers)
+
+
+@app.route("/api/download", methods=["POST"])
+def download():
+    """Khusus proses yang wajib lewat server: Audio (convert MP3) & Foto carousel (zip)."""
+    if request.is_json:
+        data = request.get_json(force=True) or {}
+    else:
+        data = request.form
+
+    url = (data.get("url") or "").strip()
+    media_type = (data.get("type") or "").strip().lower()
+
+    if not url:
+        return jsonify({"error": "Link tidak boleh kosong."}), 400
+    if media_type not in ("audio", "photo"):
+        return jsonify({"error": "Tipe download tidak valid untuk endpoint ini."}), 400
+
+    job_id = uuid.uuid4().hex[:10]
+    job_dir = DOWNLOAD_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(job_dir / "%(title).80s.%(ext)s")
+
+    ydl_opts = {**base_ydl_opts(), "outtmpl": outtmpl}
+
+    if media_type == "audio":
+        ydl_opts["noplaylist"] = True
+        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    elif media_type == "photo":
+        ydl_opts["noplaylist"] = False
+        ydl_opts["format"] = "best"
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        cleanup(job_dir)
+        return jsonify({"error": friendly_error(exc)}), 500
+
+    files = sorted(p for p in job_dir.glob("*") if p.is_file())
+    if not files:
+        cleanup(job_dir)
+        return jsonify({"error": "File hasil unduhan tidak ditemukan."}), 500
+
+    if len(files) == 1:
+        out_path = files[0]
+        cleanup_target = job_dir
+    else:
+        zip_path = DOWNLOAD_DIR / f"{job_id}_hasil.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in files:
+                zf.write(f, arcname=f.name)
+        out_path = zip_path
+        cleanup(job_dir)
+        cleanup_target = zip_path
+
+    response = send_file(out_path, as_attachment=True, download_name=out_path.name)
+
+    @response.call_on_close
+    def _cleanup():
+        cleanup(cleanup_target)
+
+    return response
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    print(f"\n Media Downloader jalan di: http://127.0.0.1:{port}\n")
+    app.run(host="0.0.0.0", port=port, debug=False)

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GRAB.IT — Video, Foto &amp; Audio Downloader</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700;800&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="logo">GRAB<span>.IT</span></div>
+      <div class="platform-tags">
+        <span class="tag tag-yt">YOUTUBE</span>
+        <span class="tag tag-tt">TIKTOK</span>
+        <span class="tag tag-ig">INSTAGRAM</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+
+    <section class="hero">
+      <h1>TEMPEL LINK.<br>AMBIL FILENYA.</h1>
+      <p class="sub">Satu kotak input. Tiga platform. Tiga format. Tanpa drama.</p>
+    </section>
+
+    <section class="input-block">
+      <form id="link-form" autocomplete="off">
+        <input
+          type="text"
+          id="url-input"
+          placeholder="https://youtube.com/watch?v=... atau tiktok.com/... atau instagram.com/..."
+          required
+        >
+        <button type="submit" class="btn btn-primary" id="check-btn">
+          DOWNLOAD →
+        </button>
+      </form>
+      <p class="hint">Tempel link lalu klik Download — link-link siap unduh langsung muncul, sekali klik langsung tersimpan.</p>
+    </section>
+
+    <section class="console" id="console">
+      <div class="console-bar">
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="console-title">status.log</span>
+      </div>
+      <div class="console-body" id="console-body">
+        <p class="log-line">$ menunggu link...</p>
+      </div>
+    </section>
+
+    <section class="result hidden" id="result">
+      <div class="result-card">
+        <div class="thumb-box">
+          <img id="result-thumb" src="" alt="thumbnail">
+          <span class="platform-badge" id="result-platform">-</span>
+        </div>
+        <div class="result-info">
+          <h2 id="result-title">-</h2>
+          <p id="result-uploader" class="meta">-</p>
+          <p id="result-gallery-note" class="meta hidden"></p>
+        </div>
+      </div>
+
+      <div class="format-grid" id="format-grid"></div>
+    </section>
+
+  </main>
+
+  <iframe name="download-frame" id="download-frame" style="display:none"></iframe>
+
+  <footer class="footer">
+    <div class="wrap">
+      <p>
+        GRAB.IT hanya alat bantu teknis. Tanggung jawab hak cipta atas konten yang diunduh
+        sepenuhnya ada di tangan pengguna. Jangan unduh &amp; sebarkan konten tanpa izin pemiliknya.
+      </p>
+    </div>
+  </footer>
+
+<script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
