@@ -1,7 +1,7 @@
 """
 Media Downloader - Backend Flask
 Mendukung: YouTube, TikTok, Instagram
-Bisa download: Video (No WM/HD), Audio (MP3), Foto/Gambar
+Bisa download: Video (No WM/HD), Audio (MP3 kalau ffmpeg ada), Foto/Gambar
 
 Arsitektur download:
 - /api/info   -> sekali panggil, ekstrak metadata SEKALIGUS link-link
@@ -11,10 +11,15 @@ Arsitektur download:
                  di server), tapi tetap lewat domain kita sendiri supaya
                  header attachment & auto-download di browser reliable.
 - /api/download -> khusus kasus yang WAJIB diproses di server: audio
-                 (butuh convert ke MP3 pakai ffmpeg) dan foto carousel
-                 (butuh dibungkus jadi .zip).
+                 (convert ke MP3 pakai ffmpeg KALAU tersedia) dan foto
+                 carousel (dibungkus jadi .zip).
 
-Dijalankan di Termux dengan: python app.py
+Bisa dijalankan di dua tempat:
+- Termux: python app.py  (ffmpeg ter-install -> audio jadi MP3 asli)
+- Vercel: deploy langsung, Vercel otomatis mengenali app.py sebagai
+  Flask entrypoint. ffmpeg TIDAK tersedia di Vercel, jadi audio dikirim
+  dalam format asli (M4A/WEBM) alih-alih MP3 -- kode ini otomatis
+  mendeteksi itu, lihat fungsi ffmpeg_available().
 """
 
 import os
@@ -237,6 +242,11 @@ def cleanup(path: Path):
         pass
 
 
+def ffmpeg_available() -> bool:
+    """Cek apakah ffmpeg terpasang di server (ada di Termux, TIDAK ada di Vercel)."""
+    return shutil.which("ffmpeg") is not None
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -379,11 +389,15 @@ def download():
     if media_type == "audio":
         ydl_opts["noplaylist"] = True
         ydl_opts["format"] = "bestaudio/best"
-        ydl_opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "192",
-        }]
+        if ffmpeg_available():
+            # ffmpeg ada (misal di Termux) -> convert beneran ke MP3
+            ydl_opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }]
+        # kalau ffmpeg TIDAK ada (misal di Vercel) -> tidak apa-apa,
+        # biarkan yt-dlp kirim file audio asli (M4A/WEBM) tanpa convert
     elif media_type == "photo":
         ydl_opts["noplaylist"] = False
         ydl_opts["format"] = "best"

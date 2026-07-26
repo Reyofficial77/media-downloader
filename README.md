@@ -158,6 +158,48 @@ akun private milik sendiri):
 **Penting:** jangan bagikan file `cookies.txt` atau `RAPIDAPI_KEY` ke siapa
 pun — keduanya bersifat kredensial pribadi.
 
+## 6b. Deploy ke Vercel
+
+Aplikasi ini bisa langsung dideploy ke Vercel — Vercel otomatis mengenali
+`app.py` sebagai Flask entrypoint karena ada `requirements.txt` di root.
+
+**Langkah-langkah:**
+
+1. Push folder `media-downloader/` ini ke repo GitHub (bikin repo baru,
+   git init, commit, push — atau upload manual lewat GitHub web kalau
+   belum familiar dengan Git).
+2. Buka [vercel.com](https://vercel.com) → **Add New → Project** →
+   pilih repo GitHub kamu tadi.
+3. Vercel otomatis mendeteksi ini project Flask (Python). Biarkan
+   pengaturan default, klik **Deploy**.
+4. Kalau kamu mengaktifkan fallback RapidAPI untuk Instagram: buka
+   **Project Settings → Environment Variables**, tambahkan:
+   - `RAPIDAPI_KEY`
+   - `RAPIDAPI_HOST`
+   - `RAPIDAPI_PATH`
+   
+   lalu **Redeploy** supaya env var-nya kepakai.
+5. Setelah selesai, Vercel kasih kamu URL publik (`namaproject.vercel.app`)
+   — website-nya bisa diakses siapa saja lewat internet, gak perlu Termux
+   nyala lagi.
+
+### Perbedaan perilaku di Vercel vs Termux (penting dibaca)
+
+| Fitur | Termux | Vercel |
+|---|---|---|
+| Video (No WM/HD), Foto | ✅ Sama cepatnya | ✅ Sama cepatnya (proxy streaming, gak butuh ffmpeg) |
+| Audio | ✅ Asli MP3 (pakai ffmpeg) | ⚠️ Dikirim format asli **M4A/WEBM**, bukan MP3 — Vercel tidak menyediakan ffmpeg |
+| Foto carousel (.zip) | ✅ | ✅ (selama prosesnya kelar dalam 60 detik) |
+| cookies.txt | ✅ Bisa | ❌ Sebaiknya jangan — filesystem Vercel sementara & naruh cookies di repo Git berisiko |
+| Instagram fallback | yt-dlp → embed → RapidAPI | Sama, tapi RapidAPI jadi lebih penting karena cookies.txt gak dipakai |
+
+Video/foto/carousel tetap secepat di Termux karena bagian itu memang tidak
+pernah butuh ffmpeg. Yang berubah cuma format file audio kalau kamu deploy
+ke Vercel. Kalau butuh audio beneran MP3 dari deployment publik, opsinya
+nanti bisa kita bahas terpisah (misalnya pakai layanan convert eksternal),
+tapi untuk sekarang M4A/WEBM sudah bisa diputar normal di hampir semua
+pemutar musik/video modern.
+
 ## 7. Catatan & batasan penting
 
 - **Instagram**: konten privat/butuh login (misalnya story dari akun private) tidak bisa
