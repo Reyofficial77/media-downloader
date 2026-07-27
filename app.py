@@ -79,9 +79,13 @@ FETCH_SECRET = os.environ.get("FETCH_SECRET", "ganti-nilai-ini-lewat-env-var-di-
 FETCH_TOKEN_TTL = 600  # detik -- link download berlaku 10 menit sejak dicek
 
 
-def sign_fetch_url(src: str, filename: str) -> str:
-    payload = json.dumps({"src": src, "name": filename, "exp": int(time.time()) + FETCH_TOKEN_TTL},
-                          separators=(",", ":")).encode()
+def sign_fetch_url(src: str, filename: str, headers: dict = None) -> str:
+    payload = json.dumps({
+        "src": src,
+        "name": filename,
+        "hdrs": headers or {},
+        "exp": int(time.time()) + FETCH_TOKEN_TTL,
+    }, separators=(",", ":")).encode()
     token = base64.urlsafe_b64encode(payload).decode()
     sig = hmac.new(FETCH_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()[:32]
     return f"{token}.{sig}"
@@ -111,19 +115,20 @@ def build_download_links(result: dict) -> dict:
     siap dipakai langsung sebagai href tombol di frontend."""
     title = result.get("title") or "hasil"
     links = result.get("links") or {}
+    hdrs_map = links.get("headers") or {}
     out = {"video": None, "video_alt": None, "photos": []}
 
     if links.get("video"):
-        out["video"] = f"/api/fetch?token={sign_fetch_url(links['video'], safe_filename(title, 'mp4'))}"
+        out["video"] = f"/api/fetch?token={sign_fetch_url(links['video'], safe_filename(title, 'mp4'), hdrs_map.get(links['video']))}"
 
     video_alt = links.get("video_alt")
     if video_alt and video_alt != links.get("video"):
-        out["video_alt"] = f"/api/fetch?token={sign_fetch_url(video_alt, safe_filename(title + ' HD', 'mp4'))}"
+        out["video_alt"] = f"/api/fetch?token={sign_fetch_url(video_alt, safe_filename(title + ' HD', 'mp4'), hdrs_map.get(video_alt))}"
 
     photos = links.get("photos") or []
     for i, p in enumerate(photos):
         suffix = f" {i + 1}" if len(photos) > 1 else ""
-        out["photos"].append(f"/api/fetch?token={sign_fetch_url(p, safe_filename(title + suffix, 'jpg'))}")
+        out["photos"].append(f"/api/fetch?token={sign_fetch_url(p, safe_filename(title + suffix, 'jpg'), hdrs_map.get(p))}")
 
     result["download"] = out
     return result
@@ -146,25 +151,15 @@ def base_ydl_opts() -> dict:
     return opts
 
 
-def friendly_error(exc: Exception) -> str:
-    """Terjemahkan error teknis yt-dlp jadi pesan yang gampang dipahami."""
+def friendly_error(exc: Exception, platform: str = "") -> str:
+    """Terjemahkan error teknis yt-dlp jadi pesan yang gampang dipahami.
+    Urutan pengecekan penting: pesan yt-dlp untuk kasus beda platform
+    sering sama-sama menyebut kata 'cookies', jadi kasus yang lebih
+    spesifik (bot-check YouTube) harus dicek DULUAN sebelum kasus umum."""
     msg = str(exc)
+    low = msg.lower()
 
-    if "empty media response" in msg.lower() or "cookies" in msg.lower():
-        return (
-            "Instagram menolak kasih data untuk link ini, dan cara tanpa-login "
-            "(embed publik) juga tidak berhasil — kemungkinan postingannya "
-            "private, sudah dihapus, atau berupa carousel banyak foto/video. "
-            "Aktifkan fallback RapidAPI (lihat README bagian 6) untuk peluang "
-            "lebih besar, atau opsi terakhir pakai cookies.txt."
-        )
-    if "private" in msg.lower():
-        return "Konten ini bersifat privat, tidak bisa diakses tanpa login sebagai akun yang punya izin."
-    if "unsupported url" in msg.lower():
-        return "Link ini belum dikenali formatnya oleh yt-dlp. Pastikan link-nya valid dan lengkap."
-    if "video unavailable" in msg.lower() or "not available" in msg.lower():
-        return "Konten sudah tidak tersedia (dihapus/private/dibatasi wilayah)."
-    if "sign in to confirm" in msg.lower() or "not a bot" in msg.lower():
+    if "sign in to confirm" in low or "not a bot" in low:
         return (
             "YouTube menolak request ini karena mendeteksi server (bukan HP biasa) "
             "yang mengaksesnya — ini pembatasan umum YouTube ke semua hosting cloud "
@@ -172,6 +167,26 @@ def friendly_error(exc: Exception) -> str:
             "dijalankan di Termux (IP HP). Untuk deployment publik, solusinya butuh "
             "cookies YouTube atau proxy residential — beri tahu saya kalau mau "
             "dibantu setup itu."
+        )
+    if platform == "instagram" and ("empty media response" in low or "cookies" in low):
+        return (
+            "Instagram menolak kasih data untuk link ini, dan cara tanpa-login "
+            "(embed publik) juga tidak berhasil — kemungkinan postingannya "
+            "private, sudah dihapus, atau berupa carousel banyak foto/video. "
+            "Aktifkan fallback RapidAPI (lihat README bagian 6) untuk peluang "
+            "lebih besar, atau opsi terakhir pakai cookies.txt."
+        )
+    if "private" in low:
+        return "Konten ini bersifat privat, tidak bisa diakses tanpa login sebagai akun yang punya izin."
+    if "unsupported url" in low:
+        return "Link ini belum dikenali formatnya oleh yt-dlp. Pastikan link-nya valid dan lengkap."
+    if "video unavailable" in low or "not available" in low:
+        return "Konten sudah tidak tersedia (dihapus/private/dibatasi wilayah)."
+    if "cookies" in low:
+        return (
+            f"{platform.capitalize() or 'Platform ini'} minta autentikasi tambahan "
+            "untuk link ini (butuh cookies). Kalau kamu yakin link-nya publik, "
+            "coba lagi beberapa saat lagi -- kalau masih gagal, kabari saya."
         )
     if "sign in" in msg.lower() or "age" in msg.lower():
         return "Konten ini butuh verifikasi login/umur di platform aslinya."
@@ -347,13 +362,13 @@ def info():
             fallback = instagram_embed_fallback(url) or rapidapi_instagram_fallback(url)
             if fallback:
                 return jsonify(build_download_links(fallback))
-        return jsonify({"error": friendly_error(exc)}), 500
+        return jsonify({"error": friendly_error(exc, platform)}), 500
 
     entries = meta.get("entries") if meta.get("_type") == "playlist" else None
     is_gallery = bool(entries)
 
     thumbnail = meta.get("thumbnail")
-    links = {"video": None, "video_alt": None, "photos": []}
+    links = {"video": None, "video_alt": None, "photos": [], "headers": {}}
 
     if is_gallery and entries:
         thumbnail = thumbnail or entries[0].get("thumbnail")
@@ -361,6 +376,8 @@ def info():
             u = e.get("url")
             if not u:
                 continue
+            if e.get("http_headers"):
+                links["headers"][u] = e["http_headers"]
             if e.get("vcodec") in (None, "none"):
                 links["photos"].append(u)
             elif not links["video"]:
@@ -368,8 +385,12 @@ def info():
     else:
         if platform == "instagram" and meta.get("vcodec") in (None, "none") and meta.get("url"):
             links["photos"].append(meta["url"])
+            if meta.get("http_headers"):
+                links["headers"][meta["url"]] = meta["http_headers"]
         else:
             links["video"] = meta.get("url")
+            if links["video"] and meta.get("http_headers"):
+                links["headers"][links["video"]] = meta["http_headers"]
 
         # cari varian kualitas lain buat tombol "HD" / kedua
         formats = meta.get("formats") or []
@@ -381,8 +402,13 @@ def info():
         ]
         progressive.sort(key=lambda f: f.get("height") or 0)
         if progressive:
-            links["video"] = links["video"] or progressive[0]["url"]
+            if not links["video"]:
+                links["video"] = progressive[0]["url"]
+                if progressive[0].get("http_headers"):
+                    links["headers"][links["video"]] = progressive[0]["http_headers"]
             links["video_alt"] = progressive[-1]["url"]
+            if progressive[-1].get("http_headers"):
+                links["headers"][links["video_alt"]] = progressive[-1]["http_headers"]
 
     result = {
         "platform": platform,
@@ -424,10 +450,17 @@ def fetch_proxy():
     src = payload["src"]
     filename = payload["name"]
 
+    # Prioritaskan header ASLI yang dipakai yt-dlp waktu ambil link ini --
+    # ini yang paling reliable karena TikTok/Instagram sering mengikat
+    # link download ke header spesifik (User-Agent, dll). Kalau gak ada,
+    # baru pakai tebakan generik.
+    original_headers = payload.get("hdrs") or {}
     headers_out = dict(UA_HEADER)
-    ref = referer_for(src)
-    if ref:
-        headers_out["Referer"] = ref
+    headers_out.update(original_headers)
+    if "Referer" not in headers_out:
+        ref = referer_for(src)
+        if ref:
+            headers_out["Referer"] = ref
 
     try:
         upstream = requests.get(src, headers=headers_out, stream=True, timeout=30)
@@ -500,7 +533,7 @@ def download():
             ydl.download([url])
     except Exception as exc:
         cleanup(job_dir)
-        return jsonify({"error": friendly_error(exc)}), 500
+        return jsonify({"error": friendly_error(exc, detect_platform(url))}), 500
 
     files = sorted(p for p in job_dir.glob("*") if p.is_file())
     if not files:
