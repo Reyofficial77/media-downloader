@@ -44,6 +44,12 @@ import yt_dlp
 app = Flask(__name__)
 CORS(app)
 
+# Cache-busting otomatis: setiap kali server restart (= tiap deploy baru di
+# Vercel), nilai ini berubah, jadi browser dipaksa ambil ulang style.css &
+# script.js yang terbaru, bukan makan cache lama.
+ASSET_VERSION = str(int(time.time()))
+app.jinja_env.globals["asset_version"] = ASSET_VERSION
+
 DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "media_downloader_tmp"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 
@@ -158,6 +164,15 @@ def friendly_error(exc: Exception) -> str:
         return "Link ini belum dikenali formatnya oleh yt-dlp. Pastikan link-nya valid dan lengkap."
     if "video unavailable" in msg.lower() or "not available" in msg.lower():
         return "Konten sudah tidak tersedia (dihapus/private/dibatasi wilayah)."
+    if "sign in to confirm" in msg.lower() or "not a bot" in msg.lower():
+        return (
+            "YouTube menolak request ini karena mendeteksi server (bukan HP biasa) "
+            "yang mengaksesnya — ini pembatasan umum YouTube ke semua hosting cloud "
+            "(Vercel, AWS, dll), bukan bug di aplikasi. Biasanya tetap normal kalau "
+            "dijalankan di Termux (IP HP). Untuk deployment publik, solusinya butuh "
+            "cookies YouTube atau proxy residential — beri tahu saya kalau mau "
+            "dibantu setup itu."
+        )
     if "sign in" in msg.lower() or "age" in msg.lower():
         return "Konten ini butuh verifikasi login/umur di platform aslinya."
 
