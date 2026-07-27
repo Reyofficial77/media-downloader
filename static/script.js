@@ -13,6 +13,7 @@ const resultGalleryNote = document.getElementById("result-gallery-note");
 const formatGrid = document.getElementById("format-grid");
 
 let frameArmed = false;
+let requestSeq = 0; // penangkal race condition: abaikan respons dari request yang sudah usang
 
 function log(message, type = "") {
   const p = document.createElement("p");
@@ -26,18 +27,32 @@ function clearLog() {
   consoleBody.innerHTML = "";
 }
 
-function safeFileName(name, ext) {
-  const clean = (name || "hasil").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 60);
-  return `${clean}.${ext}`;
+// ---- Semua download (video/foto langsung MAUPUN yang diproses server)
+// lewat iframe tersembunyi -> supaya error selalu kedeteksi & muncul di
+// status.log, bukan diam-diam kesimpen jadi file JSON.
+function triggerGetDownload(href) {
+  const [path, qs] = href.split("?");
+  const f = document.createElement("form");
+  f.method = "GET";
+  f.action = path;
+  f.target = "download-frame";
+  f.style.display = "none";
+
+  if (qs) {
+    new URLSearchParams(qs).forEach((value, key) => {
+      const input = document.createElement("input");
+      input.name = key;
+      input.value = value;
+      f.appendChild(input);
+    });
+  }
+
+  document.body.appendChild(f);
+  frameArmed = true;
+  f.submit();
+  f.remove();
 }
 
-// ---- Link video/foto langsung: proxy same-origin -> auto-download reliable ----
-function buildFetchLink(src, name) {
-  const params = new URLSearchParams({ src, name });
-  return `/api/fetch?${params.toString()}`;
-}
-
-// ---- Untuk kasus yang wajib diproses server (audio convert, foto banyak = zip) ----
 function triggerServerDownload(url, type) {
   const f = document.createElement("form");
   f.method = "POST";
@@ -62,20 +77,21 @@ function triggerServerDownload(url, type) {
 }
 
 function makeLinkButton({ label, sub, cls, href, onClick }) {
-  const el = document.createElement(href ? "a" : "button");
+  const el = document.createElement("button");
   el.className = `format-btn ${cls}`;
-  if (href) {
-    el.href = href;
-    el.setAttribute("download", "");
-    el.rel = "noreferrer";
-    el.target = "_blank";
-  }
   el.innerHTML = `
     <span class="fmt-icon">${cls.includes("audio") ? "♪" : cls.includes("photo") ? "▣" : "▶"}</span>
     <span class="fmt-label">${label}</span>
     <span class="fmt-sub">${sub}</span>
   `;
-  if (onClick) el.addEventListener("click", onClick);
+  if (href) {
+    el.addEventListener("click", () => {
+      log(`mengambil ${label}...`, "info");
+      triggerGetDownload(href);
+    });
+  } else if (onClick) {
+    el.addEventListener("click", onClick);
+  }
   return el;
 }
 
@@ -83,6 +99,8 @@ form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const url = urlInput.value.trim();
   if (!url) return;
+
+  const mySeq = ++requestSeq; // tandai request ini sebagai yang terbaru
 
   clearLog();
   resultSection.classList.add("hidden");
@@ -97,6 +115,11 @@ form.addEventListener("submit", async (e) => {
       body: JSON.stringify({ url }),
     });
     const data = await res.json();
+
+    // kalau sudah ada request BARU yang dikirim setelah ini (user ganti
+    // link sebelum request ini selesai), buang hasil ini -- jangan
+    // timpa tampilan yang sudah menampilkan hasil yang lebih baru.
+    if (mySeq !== requestSeq) return;
 
     if (!res.ok) {
       log(data.error || "terjadi kesalahan.", "err");
@@ -119,33 +142,33 @@ form.addEventListener("submit", async (e) => {
       resultGalleryNote.classList.add("hidden");
     }
 
-    // ---- render tombol dinamis sesuai apa yang tersedia ----
+    // ---- render tombol dinamis pakai link ber-token dari backend ----
     formatGrid.innerHTML = "";
-    const links = data.links || {};
+    const dl = data.download || {};
     const isTiktok = data.platform === "tiktok";
 
-    if (links.video) {
+    if (dl.video) {
       formatGrid.appendChild(makeLinkButton({
         label: isTiktok ? "VIDEO (NO WM)" : "VIDEO",
         sub: "MP4 · langsung",
         cls: "fmt-video",
-        href: buildFetchLink(links.video, safeFileName(data.title, "mp4")),
+        href: dl.video,
       }));
     }
-    if (links.video_alt && links.video_alt !== links.video) {
+    if (dl.video_alt) {
       formatGrid.appendChild(makeLinkButton({
-        label: isTiktok ? "VIDEO (HD)" : "VIDEO (HD)",
+        label: "VIDEO (HD)",
         sub: "MP4 · langsung",
         cls: "fmt-video",
-        href: buildFetchLink(links.video_alt, safeFileName(data.title + " HD", "mp4")),
+        href: dl.video_alt,
       }));
     }
-    if (data.photo_count === 1 && links.photos[0]) {
+    if (data.photo_count === 1 && dl.photos && dl.photos[0]) {
       formatGrid.appendChild(makeLinkButton({
         label: "FOTO",
         sub: "JPG · langsung",
         cls: "fmt-photo",
-        href: buildFetchLink(links.photos[0], safeFileName(data.title, "jpg")),
+        href: dl.photos[0],
       }));
     } else if (data.photo_count > 1) {
       formatGrid.appendChild(makeLinkButton({
@@ -172,9 +195,10 @@ form.addEventListener("submit", async (e) => {
 
     resultSection.classList.remove("hidden");
   } catch (err) {
+    if (mySeq !== requestSeq) return;
     log(`koneksi ke server gagal: ${err.message}`, "err");
   } finally {
-    checkBtn.disabled = false;
+    if (mySeq === requestSeq) checkBtn.disabled = false;
   }
 });
 

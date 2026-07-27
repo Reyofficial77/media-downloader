@@ -22,10 +22,15 @@ Bisa dijalankan di dua tempat:
   mendeteksi itu, lihat fungsi ffmpeg_available().
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -48,15 +53,75 @@ PLATFORM_PATTERNS = {
     "instagram": re.compile(r"instagram\.com", re.I),
 }
 
-# Whitelist domain CDN yang boleh di-proxy lewat /api/fetch.
-# Mencegah endpoint ini disalahgunakan jadi open proxy sembarang URL.
-ALLOWED_CDN_HOSTS = (
-    "googlevideo.com", "ytimg.com", "ggpht.com",
-    "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "muscdn.com",
-    "cdninstagram.com", "fbcdn.net",
-)
 
 UA_HEADER = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
+
+# ---------------------------------------------------------------------------
+# Token bertanda-tangan untuk /api/fetch
+#
+# Awalnya /api/fetch divalidasi pakai whitelist domain CDN (googlevideo.com,
+# tiktokcdn.com, dst). Ternyata link CDN asli TikTok/Instagram sering datang
+# dari domain yang berubah-ubah/tidak terduga (Akamai, edge server, dll),
+# jadi whitelist itu terlalu gampang menolak link yang sebenarnya valid.
+#
+# Sekarang: /api/info menandatangani setiap link media pakai HMAC (bukti
+# bahwa link itu memang kita yang keluarkan, sekali pakai, kedaluwarsa
+# dalam beberapa menit). /api/fetch cuma perlu verifikasi tanda tangannya,
+# bukan cek domain -- jadi tetap aman dari disalahgunakan jadi open-proxy,
+# tapi tidak lagi rewel soal domain CDN mana yang dipakai.
+FETCH_SECRET = os.environ.get("FETCH_SECRET", "ganti-nilai-ini-lewat-env-var-di-vercel")
+FETCH_TOKEN_TTL = 600  # detik -- link download berlaku 10 menit sejak dicek
+
+
+def sign_fetch_url(src: str, filename: str) -> str:
+    payload = json.dumps({"src": src, "name": filename, "exp": int(time.time()) + FETCH_TOKEN_TTL},
+                          separators=(",", ":")).encode()
+    token = base64.urlsafe_b64encode(payload).decode()
+    sig = hmac.new(FETCH_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{token}.{sig}"
+
+
+def verify_fetch_token(token_full: str):
+    try:
+        token, sig = token_full.rsplit(".", 1)
+        expected = hmac.new(FETCH_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(token.encode()))
+        if payload.get("exp", 0) < time.time():
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def safe_filename(name: str, ext: str) -> str:
+    clean = re.sub(r'[\\/:*?"<>|]+', "_", (name or "hasil"))[:60].strip() or "hasil"
+    return f"{clean}.{ext}"
+
+
+def build_download_links(result: dict) -> dict:
+    """Ubah link mentah (result['links']) jadi href /api/fetch?token=... yang
+    siap dipakai langsung sebagai href tombol di frontend."""
+    title = result.get("title") or "hasil"
+    links = result.get("links") or {}
+    out = {"video": None, "video_alt": None, "photos": []}
+
+    if links.get("video"):
+        out["video"] = f"/api/fetch?token={sign_fetch_url(links['video'], safe_filename(title, 'mp4'))}"
+
+    video_alt = links.get("video_alt")
+    if video_alt and video_alt != links.get("video"):
+        out["video_alt"] = f"/api/fetch?token={sign_fetch_url(video_alt, safe_filename(title + ' HD', 'mp4'))}"
+
+    photos = links.get("photos") or []
+    for i, p in enumerate(photos):
+        suffix = f" {i + 1}" if len(photos) > 1 else ""
+        out["photos"].append(f"/api/fetch?token={sign_fetch_url(p, safe_filename(title + suffix, 'jpg'))}")
+
+    result["download"] = out
+    return result
+
 
 # Kalau ada file cookies.txt di folder project ini, otomatis dipakai supaya
 # yt-dlp dianggap "sudah login" saat akses Instagram/TikTok/YouTube yang
@@ -216,22 +281,6 @@ def detect_platform(url: str) -> str:
     return "unknown"
 
 
-def is_proxyable(url: str) -> bool:
-    """Amankan /api/fetch dari jadi open-proxy: izinkan domain CDN resmi
-    platform, ATAU URL yang jelas-jelas mengarah ke file media langsung
-    (dipakai untuk link dari layanan fallback pihak ketiga)."""
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False
-    if parsed.scheme != "https":
-        return False
-    host = parsed.netloc.lower()
-    if any(host.endswith(allowed) for allowed in ALLOWED_CDN_HOSTS):
-        return True
-    return parsed.path.lower().endswith((".mp4", ".jpg", ".jpeg", ".png", ".webp", ".m4a", ".mp3"))
-
-
 def cleanup(path: Path):
     try:
         if path.is_dir():
@@ -282,7 +331,7 @@ def info():
         if platform == "instagram":
             fallback = instagram_embed_fallback(url) or rapidapi_instagram_fallback(url)
             if fallback:
-                return jsonify(fallback)
+                return jsonify(build_download_links(fallback))
         return jsonify({"error": friendly_error(exc)}), 500
 
     entries = meta.get("entries") if meta.get("_type") == "playlist" else None
@@ -329,24 +378,53 @@ def info():
         "photo_count": len(links["photos"]),
         "links": links,
     }
-    return jsonify(result)
+    return jsonify(build_download_links(result))
+
+
+def referer_for(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    if "tiktok" in host or "muscdn" in host:
+        return "https://www.tiktok.com/"
+    if "cdninstagram" in host or "fbcdn" in host:
+        return "https://www.instagram.com/"
+    if "googlevideo" in host or "ytimg" in host or "ggpht" in host:
+        return "https://www.youtube.com/"
+    return ""
 
 
 @app.route("/api/fetch")
 def fetch_proxy():
     """Proxy streaming: teruskan bytes dari CDN sumber langsung ke browser,
-    tanpa nunggu file selesai penuh dulu di server (chunk-by-chunk)."""
-    src = request.args.get("src", "")
-    filename = request.args.get("name", "download")
+    tanpa nunggu file selesai penuh dulu di server (chunk-by-chunk).
+    Divalidasi pakai token bertanda-tangan dari /api/info, BUKAN whitelist
+    domain -- karena domain CDN TikTok/Instagram sering berubah-ubah."""
+    token = request.args.get("token", "")
+    payload = verify_fetch_token(token)
+    if not payload:
+        return jsonify({
+            "error": "Link download ini sudah kedaluwarsa atau tidak valid. "
+                     "Klik Download lagi di halaman utama untuk ambil link yang baru."
+        }), 400
 
-    if not src or not is_proxyable(src):
-        return jsonify({"error": "Sumber file tidak valid."}), 400
+    src = payload["src"]
+    filename = payload["name"]
+
+    headers_out = dict(UA_HEADER)
+    ref = referer_for(src)
+    if ref:
+        headers_out["Referer"] = ref
 
     try:
-        upstream = requests.get(src, headers=UA_HEADER, stream=True, timeout=30)
+        upstream = requests.get(src, headers=headers_out, stream=True, timeout=30)
         upstream.raise_for_status()
     except Exception as exc:
-        return jsonify({"error": f"Gagal mengambil file dari sumber: {exc}"}), 502
+        return jsonify({
+            "error": (
+                "Sumber file menolak permintaan ini (link mungkin sudah kedaluwarsa). "
+                "Klik Download lagi untuk ambil link baru yang masih aktif. "
+                f"(detail: {exc})"
+            )
+        }), 502
 
     def generate():
         for chunk in upstream.iter_content(chunk_size=65536):
